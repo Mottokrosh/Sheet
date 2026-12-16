@@ -96,6 +96,21 @@ div.token span.at-will {
 }
 header h1 { text-transform: uppercase; margin: 0 0 20px 0; font-size: 35px; background: none; padding: 0 !important; }
 header h1:hover { cursor: auto; }
+.error-banner {
+	max-width: 640px;
+	margin: 12px auto;
+	padding: 10px 14px;
+	background: #f4e4c8;
+	border: 1px solid #8a2b1a;
+	color: #5a1a0e;
+	text-align: center;
+	float: none;
+}
+.error-banner p {
+	margin: 0 0 8px;
+	float: none;
+}
+
 #status {
 	position: fixed;
 	bottom: 80px;

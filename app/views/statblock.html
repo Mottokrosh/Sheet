@@ -111,6 +111,10 @@
 		<strong>Feats</strong>
 		<span ng-repeat="f in character.feats" title="{{f.notes}}">{{f.name}}{{$last ? '' : ', '}}</span>
 	</p>
+	<p ng-show="character.traits.length">
+		<strong>Traits</strong>
+		<span ng-repeat="t in character.traits | orderBy:['type', 'name']" title="{{t.notes}}">{{t.name}}<span ng-show="t.type"> ({{t.type}})</span>{{$last ? '' : ', '}}</span>
+	</p>
 	<p class="skills">
 		<strong>Skills</strong>
 		<span ng-repeat="(skill, s) in filterSkills(character.skills)">{{skill|skillName}}<span ng-show="s.name">: {{s.name}}</span> {{s.total}}<span ng-show="s.misc"> ({{s.misc}})</span>{{$last ? '' : ', '}}</span><span ng-show="character.skills.conditionalModifiers">; <strong>Conditional Modifiers</strong> {{character.skills.conditionalModifiers}}</span>
