@@ -1,7 +1,7 @@
 var express = require('express');
 var cookieParser = require('cookie-parser');
 var session = require('express-session');
-var MongoStore = require('connect-mongo')(session);
+var MongoStore = require('connect-mongo').default;
 var logfmt = require('logfmt');
 var _ = require('underscore');
 var { OAuth2Client } = require('google-auth-library');
@@ -71,8 +71,6 @@ var clientPromise = null;
 function getClient() {
 	if (!clientPromise) {
 		var client = new MongoClient(mongoUri, {
-			useNewUrlParser: true,
-			useUnifiedTopology: true,
 			// Fail fast (well inside Heroku's 30s router timeout) so a broken
 			// connection shows up as a logged 500 instead of a hanging request.
 			serverSelectionTimeoutMS: 5000
@@ -93,6 +91,8 @@ function getCollection() {
 
 // The session store only accepts a single connection attempt, so give it a
 // promise that keeps retrying until the database is reachable.
+var sessionStoreReady = false;
+
 function getClientWithRetry() {
 	return getClient().catch(function (err) {
 		console.log('Session store: database not reachable yet, retrying in 5s.', err.message);
@@ -140,10 +140,13 @@ app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true }));
 // Sessions live in MongoDB, so logins survive restarts and deploys. MongoDB
 // removes expired sessions itself (TTL index on `expires`).
-var sessionStore = new MongoStore({
-	clientPromise: getClientWithRetry(),
+var sessionStore = MongoStore.create({
+	clientPromise: getClientWithRetry().then(function (client) {
+		sessionStoreReady = true;
+		return client;
+	}),
 	dbName: dbName,
-	collection: 'sessions',
+	collectionName: 'sessions',
 	touchAfter: 24 * 60 * 60 // write an unchanged session back at most once a day
 });
 
@@ -165,7 +168,7 @@ var sessionMiddleware = session({
 // Only routes that need to know who is logged in get sessions, so static
 // files never wait on the database.
 function sessionReady(req, res, next) {
-	if (sessionStore.state !== 'connected') {
+	if (!sessionStoreReady) {
 		return res.sendStatus(503); // shown as an error banner, not as a logout
 	}
 	next();
@@ -400,7 +403,7 @@ app.post(apiBase + '/characters', ensureAuthenticated, function (req, res, next)
 		}
 		query(async (col) => {
 			const r = await col.insertOne(req.body);
-			res.status(201).send(r.ops[0]);
+			res.status(201).send({ ...req.body, _id: r.insertedId });
 		}, next);
 	} else {
 		res.sendStatus(401);
@@ -435,13 +438,13 @@ app.put(apiBase + '/characters/:id', ensureAuthenticated, function (req, res, ne
 		if (_.isEmpty(changes)) {
 			return res.sendStatus(400);
 		}
-		const r = await col.findOneAndUpdate(
+		const updated = await col.findOneAndUpdate(
 			{ _id: doc._id, user: doc.user },
 			{ $set: changes },
-			{ returnOriginal: false },
+			{ returnDocument: 'after' },
 		);
-		if (r.value) {
-			res.send(r.value);
+		if (updated) {
+			res.send(updated);
 		} else {
 			res.sendStatus(409); // owner changed between the check and the update
 		}
@@ -451,17 +454,18 @@ app.put(apiBase + '/characters/:id', ensureAuthenticated, function (req, res, ne
 // Update Comments
 app.patch(apiBase + '/characters/:id/comment', ensureAuthenticated, function (req, res, next) {
 	if (req.body.user && req.body.user.id) {
+		if (!ObjectId.isValid(req.params.id)) {
+			return res.sendStatus(404);
+		}
 		query(async (col) => {
 			const { comments } = req.body;
-			const current = await col.findOne({ _id: new ObjectId(req.params.id) });
-			const updated = { ...current, comments };
-			const r = await col.findOneAndUpdate(
+			const updated = await col.findOneAndUpdate(
 				{ _id: new ObjectId(req.params.id) },
-				{ $set: updated },
-				{ returnOriginal: false },
+				{ $set: { comments } },
+				{ returnDocument: 'after' },
 			);
-			if (r.value) {
-				res.send(r.value);
+			if (updated) {
+				res.send(updated);
 			} else {
 				res.sendStatus(404);
 			}
