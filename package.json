@@ -40,7 +40,7 @@
     "grunt-contrib-jshint": "~0.7.1",
     "grunt-contrib-uglify": "~0.2.0",
     "grunt-contrib-watch": "~0.5.2",
-    "grunt-google-cdn": "~0.2.0",
+    "grunt-google-cdn": "~0.4.3",
     "grunt-gss-pull": "~0.1.2",
     "grunt-karma": "^4.0.0",
     "grunt-newer": "~0.5.4",
