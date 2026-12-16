@@ -75,43 +75,24 @@ angular.module('sheetApp', [
 		window.google.accounts.id.initialize({
 			client_id: cid,
 			callback: function (data) {
-				const info = JSON.parse(
-					window.atob(data.credential.split(".")[1])
-				);
-				if (!info) {
-					return;
-				}
-				const validIssuers = [
-					'accounts.google.com',
-					'https://accounts.google.com',
-				];
-				const hasExpired = Date.now() > info.exp * 1000;
-				const invalidClient = info.aud !== cid;
-				const invalidIssuer = !validIssuers.includes(info.iss);
-				if (hasExpired || invalidClient || invalidIssuer) {
-					return;
-				}
-				const user = {
-					provider: 'google',
-					id: info.sub,
-					displayName: info.name,
-					name: {
-						givenName: info.given_name,
-						familyName: info.family_name, // No family_name key observed, but possibly not always present
-					},
-					emails: [{ value: info.email }],
-					email: info.email,
-					avatar: info.picture,
-					token: data.credential,
-				};
-				document.cookie =
-					'sheetuser=' +
-					JSON.stringify(user) +
-					';max-age=2592000;path=/';
-				location.href =
-					location.hostname === 'localhost'
-						? '/pathfinder_dev'
-						: '/pathfinder';
+				// The server verifies the token once and starts a long-lived
+				// session; it also sets the sheetuser cookie the app reads.
+				fetch('/auth/google', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					credentials: 'same-origin',
+					body: JSON.stringify({ credential: data.credential })
+				}).then(function (response) {
+					if (!response.ok) {
+						throw new Error('Sign-in failed: ' + response.status);
+					}
+					location.href =
+						location.hostname === 'localhost'
+							? '/pathfinder_dev'
+							: '/pathfinder';
+				}).catch(function () {
+					window.alert('Sorry, signing in did not work. Please try again in a moment.');
+				});
 			},
 		});
 		return {
