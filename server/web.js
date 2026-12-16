@@ -1,15 +1,5 @@
-// Node >= 12 removed `res._headers`, which express 3's bundled `send` still
-// reads when handling conditional requests (If-Modified-Since / If-None-Match).
-// Without this shim any cached browser reload of a static file crashes the process.
-var http = require('http');
-if (!Object.getOwnPropertyDescriptor(http.ServerResponse.prototype, '_headers')) {
-	Object.defineProperty(http.ServerResponse.prototype, '_headers', {
-		configurable: true,
-		get: function () { return this.getHeaders(); }
-	});
-}
-
 var express = require('express');
+var cookieParser = require('cookie-parser');
 var session = require('express-session');
 var MongoStore = require('connect-mongo')(session);
 var logfmt = require('logfmt');
@@ -143,11 +133,11 @@ if (isProduction) {
 	app.enable('trust proxy'); // so secure cookies work behind Heroku's router
 }
 app.use(logfmt.requestLogger());
-app.use(express.cookieParser());
-app.use(express.json()); // this, urlencoded, and multipart supercede bodyParser
-app.use(express.urlencoded());
-app.use(express.multipart());
-app.use(express.methodOverride());
+app.use(cookieParser());
+// Some characters are over 1 MB (largest ~1.05 MB; 226 are over Express 4's
+// 100 KB default), so allow plenty of room below MongoDB's 16 MB cap.
+app.use(express.json({ limit: '5mb' }));
+app.use(express.urlencoded({ extended: true }));
 // Sessions live in MongoDB, so logins survive restarts and deploys. MongoDB
 // removes expired sessions itself (TTL index on `expires`).
 var sessionStore = new MongoStore({
@@ -176,7 +166,7 @@ var sessionMiddleware = session({
 // files never wait on the database.
 function sessionReady(req, res, next) {
 	if (sessionStore.state !== 'connected') {
-		return res.send(503); // shown as an error banner, not as a logout
+		return res.sendStatus(503); // shown as an error banner, not as a logout
 	}
 	next();
 }
@@ -280,7 +270,7 @@ function ensureAuthenticated(req, res, next) {
 				return next();
 			}
 			clearLogin(req, res);
-			res.send(401);
+			res.sendStatus(401);
 		})
 		.catch(next)
 	;
@@ -303,7 +293,7 @@ async function query(cb, next) {
 app.post('/auth/google', function (req, res, next) {
 	var credential = req.body && req.body.credential;
 	if (!credential) {
-		return res.send(400);
+		return res.sendStatus(400);
 	}
 	oAuth2Client.verifyIdToken({ idToken: credential, audience: NEW_GOOGLE_CLIENT_ID })
 		.then(function (ticket) {
@@ -318,7 +308,7 @@ app.post('/auth/google', function (req, res, next) {
 			});
 		}, function (err) {
 			console.log('GOOGLE SIGN-IN REJECTED', err.message);
-			res.send(401);
+			res.sendStatus(401);
 		})
 		.catch(next);
 });
@@ -348,11 +338,11 @@ function isOwner(owner, user) {
 async function findOwnedCharacter(col, req, res) {
 	const user = verifiedUser(req);
 	if (!user) {
-		res.send(401);
+		res.sendStatus(401);
 		return null;
 	}
 	if (!ObjectId.isValid(req.params.id)) {
-		res.send(404);
+		res.sendStatus(404);
 		return null;
 	}
 	const doc = await col.findOne(
@@ -360,11 +350,11 @@ async function findOwnedCharacter(col, req, res) {
 		{ projection: { user: 1 } }
 	);
 	if (!doc) {
-		res.send(404);
+		res.sendStatus(404);
 		return null;
 	}
 	if (!isOwner(doc.user, user)) {
-		res.send(403);
+		res.sendStatus(403);
 		return null;
 	}
 	return doc;
@@ -385,7 +375,7 @@ app.get(apiBase + '/characters', ensureAuthenticated, function (req, res, next) 
 		q = JSON.parse(req.query.q.replace(/@\$/g, '$'));
 		f = JSON.parse(req.query.f);
 	} catch (err) {
-		return res.send(400);
+		return res.sendStatus(400);
 	}
 
 	query(async (col) => {
@@ -406,28 +396,28 @@ app.post(apiBase + '/characters', ensureAuthenticated, function (req, res, next)
 	if (req.body.user && req.body.user.id) {
 		// the new character must belong to whoever is logged in
 		if (!isOwner(req.body.user, verifiedUser(req))) {
-			return res.send(403);
+			return res.sendStatus(403);
 		}
 		query(async (col) => {
 			const r = await col.insertOne(req.body);
 			res.status(201).send(r.ops[0]);
 		}, next);
 	} else {
-		res.send(401);
+		res.sendStatus(401);
 	}
 });
 
 // Read
 app.get(apiBase + '/characters/:id', function (req, res, next) { // this call doesn't require auth to allow for statblock sharing
 	if (!ObjectId.isValid(req.params.id)) {
-		return res.send(404);
+		return res.sendStatus(404);
 	}
 	query(async (col) => {
 		const doc = await col.findOne({ _id: new ObjectId(req.params.id) });
 		if (doc) {
 			res.send(doc);
 		} else {
-			res.send(404);
+			res.sendStatus(404);
 		}
 	}, next);
 });
@@ -443,7 +433,7 @@ app.put(apiBase + '/characters/:id', ensureAuthenticated, function (req, res, ne
 		}
 		const changes = _.omit(req.body, ['_id', 'user']);
 		if (_.isEmpty(changes)) {
-			return res.send(400);
+			return res.sendStatus(400);
 		}
 		const r = await col.findOneAndUpdate(
 			{ _id: doc._id, user: doc.user },
@@ -453,7 +443,7 @@ app.put(apiBase + '/characters/:id', ensureAuthenticated, function (req, res, ne
 		if (r.value) {
 			res.send(r.value);
 		} else {
-			res.send(409); // owner changed between the check and the update
+			res.sendStatus(409); // owner changed between the check and the update
 		}
 	}, next);
 });
@@ -473,11 +463,11 @@ app.patch(apiBase + '/characters/:id/comment', ensureAuthenticated, function (re
 			if (r.value) {
 				res.send(r.value);
 			} else {
-				res.send(404);
+				res.sendStatus(404);
 			}
 		}, next);
 	} else {
-		res.send(401);
+		res.sendStatus(401);
 	}
 });
 
@@ -491,7 +481,7 @@ app.delete('/collections/characters/:id', ensureAuthenticated, function(req, res
 			return;
 		}
 		await col.deleteOne({ _id: doc._id });
-		res.send(204); // (No Content)
+		res.sendStatus(204); // (No Content)
 	}, next);
 });
 
