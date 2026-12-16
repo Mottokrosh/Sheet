@@ -120,26 +120,32 @@ function authCallbackHandler(req, res) {
 
 // --- Helper Functions ---
 
+// Sets req.verifiedUser ({ id, provider }) to the identity that was actually
+// verified, so routes never have to trust ids from the cookie or the body.
 function ensureAuthenticated(req, res, next) {
 	verifyGoogleUser(req)
 		.then(function (ticket) {
-			console.log('SUCCESSFUL GOOGLE TOKEN VERIFICATION', ticket);
-			return next();
-		})
-		.catch(function (err) {
+			return { id: ticket.getPayload().sub, provider: 'google' };
+		}, function (err) {
 			if (err) {
-				console.log('UNSUCCESSFUL GOOGLE TOKEN VERIFICATION', err);
+				console.log('UNSUCCESSFUL GOOGLE TOKEN VERIFICATION', err.message);
 			}
-			if (req.isAuthenticated()) {
-				console.log('SUCCESSFUL LEGACY VERIFICATION', req.cookies.sheetuser);
-				return next();
-			} else {
-				console.log('UNAUTHORIZED', req.cookies.sheetuser);
-				req.logout();
-				res.clearCookie('sheetuser');
-				res.send(401);
+			if (req.isAuthenticated() && req.user && req.user.id !== undefined) {
+				return { id: String(req.user.id), provider: req.user.provider };
 			}
+			return null;
 		})
+		.then(function (verifiedUser) {
+			if (verifiedUser) {
+				req.verifiedUser = verifiedUser;
+				return next();
+			}
+			console.log('UNAUTHORIZED');
+			req.logout();
+			res.clearCookie('sheetuser');
+			res.send(401);
+		})
+		.catch(next)
 	;
 }
 
@@ -185,6 +191,46 @@ app.get('/auth/github/callback',
 	authCallbackHandler
 );
 
+// --- Ownership ---
+
+// The logged-in user, as verified by ensureAuthenticated.
+function verifiedUser(req) {
+	return req.verifiedUser || null;
+}
+
+function isOwner(owner, user) {
+	return !!owner && owner.id !== undefined && owner.id !== null &&
+		owner.id.toString() === user.id.toString() &&
+		owner.provider === user.provider;
+}
+
+// Load a character's owner and check it against the logged-in user.
+// Sends 401/403/404 itself and resolves to null, or resolves to the doc.
+async function findOwnedCharacter(col, req, res) {
+	const user = verifiedUser(req);
+	if (!user) {
+		res.send(401);
+		return null;
+	}
+	if (!ObjectId.isValid(req.params.id)) {
+		res.send(404);
+		return null;
+	}
+	const doc = await col.findOne(
+		{ _id: new ObjectId(req.params.id) },
+		{ projection: { user: 1 } }
+	);
+	if (!doc) {
+		res.send(404);
+		return null;
+	}
+	if (!isOwner(doc.user, user)) {
+		res.send(403);
+		return null;
+	}
+	return doc;
+}
+
 // --- API Routes ---
 
 var apiBase = '/api/v1';
@@ -219,6 +265,10 @@ app.get(apiBase + '/characters', ensureAuthenticated, function (req, res, next) 
 app.post(apiBase + '/characters', ensureAuthenticated, function (req, res, next) {
 	// require a user object in the body minimally
 	if (req.body.user && req.body.user.id) {
+		// the new character must belong to whoever is logged in
+		if (!isOwner(req.body.user, verifiedUser(req))) {
+			return res.send(403);
+		}
 		query(async (col) => {
 			const r = await col.insertOne(req.body);
 			res.status(201).send(r.ops[0]);
@@ -244,33 +294,29 @@ app.get(apiBase + '/characters/:id', function (req, res, next) { // this call do
 });
 
 // Update
+// Ownership is checked against the stored character, never against the
+// user object the client sends, and an update can never change the owner.
 app.put(apiBase + '/characters/:id', ensureAuthenticated, function (req, res, next) {
-	if (req.body.user && req.body.user.id) {
-		query(async (col) => {
-			// Currently logged in user's information gets pulled from sheetuser cookie
-			const user = JSON.parse(req.cookies.sheetuser);
-			const { id: userId, provider: userProvider } = user;
-			// The user associated with the character in question is set on req.body
-			// when we call 'angular.extend'
-			const { id: creatorId, provider: creatorProvider } = req.body.user;
-			// Diff the ID's (and the providers, to be safe) to see if there's a discrepency
-			if (userId.toString() !== creatorId.toString() || userProvider !== creatorProvider) {
-				return res.send(403);
-			}
-			const r = await col.findOneAndUpdate(
-				{ _id: new ObjectId(req.params.id) },
-				{ $set: req.body },
-				{ returnOriginal: false },
-			);
-			if (r.value) {
-				res.send(r.value);
-			} else {
-				res.send(404);
-			}
-		}, next);
-	} else {
-		res.send(401);
-	}
+	query(async (col) => {
+		const doc = await findOwnedCharacter(col, req, res);
+		if (!doc) {
+			return;
+		}
+		const changes = _.omit(req.body, ['_id', 'user']);
+		if (_.isEmpty(changes)) {
+			return res.send(400);
+		}
+		const r = await col.findOneAndUpdate(
+			{ _id: doc._id, user: doc.user },
+			{ $set: changes },
+			{ returnOriginal: false },
+		);
+		if (r.value) {
+			res.send(r.value);
+		} else {
+			res.send(409); // owner changed between the check and the update
+		}
+	}, next);
 });
 
 // Update Comments
@@ -300,31 +346,10 @@ app.patch(apiBase + '/characters/:id/comment', ensureAuthenticated, function (re
 // Only the logged-in owner may delete a character. (The app itself soft-deletes
 // via PUT with status "deleted"; this endpoint is not called by the frontend.)
 app.delete('/collections/characters/:id', ensureAuthenticated, function(req, res, next) {
-	if (!ObjectId.isValid(req.params.id)) {
-		return res.send(404);
-	}
-	let user;
-	try {
-		user = JSON.parse(req.cookies.sheetuser);
-	} catch (err) {
-		return res.send(401);
-	}
-	if (!user || user.id === undefined || user.id === null) {
-		return res.send(401);
-	}
 	query(async (col) => {
-		const doc = await col.findOne(
-			{ _id: new ObjectId(req.params.id) },
-			{ projection: { user: 1 } }
-		);
+		const doc = await findOwnedCharacter(col, req, res);
 		if (!doc) {
-			return res.send(404);
-		}
-		const owner = doc.user || {};
-		if (owner.id === undefined || owner.id === null ||
-			owner.id.toString() !== user.id.toString() ||
-			owner.provider !== user.provider) {
-			return res.send(403);
+			return;
 		}
 		await col.deleteOne({ _id: doc._id });
 		res.send(204); // (No Content)
