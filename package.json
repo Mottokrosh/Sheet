@@ -16,7 +16,7 @@
     "express": "^4.22.3",
     "express-session": "^1.16.1",
     "express-sslify": "^1.2.0",
-    "google-auth-library": "^5.0.0",
+    "google-auth-library": "^11.4.1",
     "logfmt": "~0.21.0",
     "mongodb": "^7.10.1",
     "passport": "^0.4.1",
