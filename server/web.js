@@ -143,18 +143,35 @@ function ensureAuthenticated(req, res, next) {
 	;
 }
 
-async function query(cb, next) {
-	const client = new MongoClient(mongoUri, { useNewUrlParser: true, useUnifiedTopology: true });
+// One shared client for the whole process. The driver keeps a connection pool
+// and reconnects on its own, so there is no need to connect per request.
+var clientPromise = null;
 
+function getCollection() {
+	if (!clientPromise) {
+		var client = new MongoClient(mongoUri, {
+			useNewUrlParser: true,
+			useUnifiedTopology: true,
+			// Fail fast (well inside Heroku's 30s router timeout) so a broken
+			// connection shows up as a logged 500 instead of a hanging request.
+			serverSelectionTimeoutMS: 5000
+		});
+		clientPromise = client.connect().catch(function (err) {
+			clientPromise = null; // let the next request try again
+			throw err;
+		});
+	}
+	return clientPromise.then(function (client) {
+		return client.db(dbName).collection(collectionName);
+	});
+}
+
+async function query(cb, next) {
 	try {
-		await client.connect();
-		const db = client.db(dbName);
-		const col = db.collection(collectionName);
-		cb(col, client);
-		
+		const col = await getCollection();
+		await cb(col);
 	} catch (err) {
 		console.log(err.stack);
-		client.close();
 		return next(err);
 	}
 }
@@ -178,10 +195,15 @@ app.get(apiBase, ensureAuthenticated, function (req, res) {
 
 // Read All
 app.get(apiBase + '/characters', ensureAuthenticated, function (req, res, next) {
-	const q = JSON.parse(req.query.q.replace(/@\$/g, '$'));
-	const f = JSON.parse(req.query.f);
+	let q, f;
+	try {
+		q = JSON.parse(req.query.q.replace(/@\$/g, '$'));
+		f = JSON.parse(req.query.f);
+	} catch (err) {
+		return res.send(400);
+	}
 
-	query(async (col, client) => {
+	query(async (col) => {
 		const docs = await col.find(
 			q,
 			{
@@ -190,7 +212,6 @@ app.get(apiBase + '/characters', ensureAuthenticated, function (req, res, next) 
 			}
 		).toArray();
 		res.send(docs);
-		client.close();
 	}, next);
 });
 
@@ -198,10 +219,9 @@ app.get(apiBase + '/characters', ensureAuthenticated, function (req, res, next) 
 app.post(apiBase + '/characters', ensureAuthenticated, function (req, res, next) {
 	// require a user object in the body minimally
 	if (req.body.user && req.body.user.id) {
-		query(async (col, client) => {
+		query(async (col) => {
 			const r = await col.insertOne(req.body);
 			res.status(201).send(r.ops[0]);
-			client.close();
 		}, next);
 	} else {
 		res.send(401);
@@ -210,19 +230,15 @@ app.post(apiBase + '/characters', ensureAuthenticated, function (req, res, next)
 
 // Read
 app.get(apiBase + '/characters/:id', function (req, res, next) { // this call doesn't require auth to allow for statblock sharing
-	query(async (col, client) => {
-		try {
-			const doc = await col.findOne({ _id: new ObjectId(req.params.id) });
-			if (doc) {
-				res.send(doc);
-			} else {
-				res.send(404);
-			}
-			client.close();
-
-		} catch (err) {
-			client.close();
-			return next(err);
+	if (!ObjectId.isValid(req.params.id)) {
+		return res.send(404);
+	}
+	query(async (col) => {
+		const doc = await col.findOne({ _id: new ObjectId(req.params.id) });
+		if (doc) {
+			res.send(doc);
+		} else {
+			res.send(404);
 		}
 	}, next);
 });
@@ -230,33 +246,26 @@ app.get(apiBase + '/characters/:id', function (req, res, next) { // this call do
 // Update
 app.put(apiBase + '/characters/:id', ensureAuthenticated, function (req, res, next) {
 	if (req.body.user && req.body.user.id) {
-		query(async (col, client) => {
-			try {
-				// Currently logged in user's information gets pulled from sheetuser cookie
-				const user = JSON.parse(req.cookies.sheetuser);
-				const { id: userId, provider: userProvider } = user;
-				// The user associated with the character in question is set on req.body
-				// when we call 'angular.extend'
-				const { id: creatorId, provider: creatorProvider } = req.body.user;
-				// Diff the ID's (and the providers, to be safe) to see if there's a discrepency
-				if (userId.toString() !== creatorId.toString() || userProvider !== creatorProvider) {
-					return res.send(403);
-				}
-				const r = await col.findOneAndUpdate(
-					{ _id: new ObjectId(req.params.id) },
-					{ $set: req.body },
-					{ returnOriginal: false },
-				);
-				if (r.value) {
-					res.send(r.value);
-				} else {
-					res.send(404);
-				}
-				client.close();
-
-			} catch (err) {
-				client.close();
-				return next(err);
+		query(async (col) => {
+			// Currently logged in user's information gets pulled from sheetuser cookie
+			const user = JSON.parse(req.cookies.sheetuser);
+			const { id: userId, provider: userProvider } = user;
+			// The user associated with the character in question is set on req.body
+			// when we call 'angular.extend'
+			const { id: creatorId, provider: creatorProvider } = req.body.user;
+			// Diff the ID's (and the providers, to be safe) to see if there's a discrepency
+			if (userId.toString() !== creatorId.toString() || userProvider !== creatorProvider) {
+				return res.send(403);
+			}
+			const r = await col.findOneAndUpdate(
+				{ _id: new ObjectId(req.params.id) },
+				{ $set: req.body },
+				{ returnOriginal: false },
+			);
+			if (r.value) {
+				res.send(r.value);
+			} else {
+				res.send(404);
 			}
 		}, next);
 	} else {
@@ -265,39 +274,60 @@ app.put(apiBase + '/characters/:id', ensureAuthenticated, function (req, res, ne
 });
 
 // Update Comments
-app.patch(apiBase + '/characters/:id/comment', ensureAuthenticated, async (req, res, next) => {
+app.patch(apiBase + '/characters/:id/comment', ensureAuthenticated, function (req, res, next) {
 	if (req.body.user && req.body.user.id) {
-		query(async (col, client) => {
-			try {
-				const { comments } = req.body;
-				const current = await col.findOne({ _id: new ObjectId(req.params.id) });
-				const updated = { ...current, comments };
-				const r = await col.findOneAndUpdate(
-					{ _id: new ObjectId(req.params.id) },
-					{ $set: updated },
-					{ returnOriginal: false },
-				);
-				if (r.value) {
-					res.send(r.value);
-				} else {
-					res.send(404);
-				}
-				client.close();
-
-			} catch (err) {
-				client.close();
-				return next(err);
+		query(async (col) => {
+			const { comments } = req.body;
+			const current = await col.findOne({ _id: new ObjectId(req.params.id) });
+			const updated = { ...current, comments };
+			const r = await col.findOneAndUpdate(
+				{ _id: new ObjectId(req.params.id) },
+				{ $set: updated },
+				{ returnOriginal: false },
+			);
+			if (r.value) {
+				res.send(r.value);
+			} else {
+				res.send(404);
 			}
-		});
+		}, next);
+	} else {
+		res.send(401);
 	}
 });
 
 // Delete
-app.delete('/collections/characters/:id', function(req, res, next) {
-	query(async (col, client) => {
-		await col.findOneAndDelete({ _id: new ObjectId(req.params.id) });
+// Only the logged-in owner may delete a character. (The app itself soft-deletes
+// via PUT with status "deleted"; this endpoint is not called by the frontend.)
+app.delete('/collections/characters/:id', ensureAuthenticated, function(req, res, next) {
+	if (!ObjectId.isValid(req.params.id)) {
+		return res.send(404);
+	}
+	let user;
+	try {
+		user = JSON.parse(req.cookies.sheetuser);
+	} catch (err) {
+		return res.send(401);
+	}
+	if (!user || user.id === undefined || user.id === null) {
+		return res.send(401);
+	}
+	query(async (col) => {
+		const doc = await col.findOne(
+			{ _id: new ObjectId(req.params.id) },
+			{ projection: { user: 1 } }
+		);
+		if (!doc) {
+			return res.send(404);
+		}
+		const owner = doc.user || {};
+		if (owner.id === undefined || owner.id === null ||
+			owner.id.toString() !== user.id.toString() ||
+			owner.provider !== user.provider) {
+			return res.send(403);
+		}
+		await col.deleteOne({ _id: doc._id });
 		res.send(204); // (No Content)
-		client.close();
 	}, next);
 });
 
