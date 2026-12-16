@@ -19,7 +19,7 @@
     "google-auth-library": "^11.4.1",
     "logfmt": "~0.21.0",
     "mongodb": "^7.10.1",
-    "passport": "^0.4.1",
+    "passport": "^0.7.0",
     "passport-github": "^1.1.0",
     "underscore": "^1.13.8"
   },

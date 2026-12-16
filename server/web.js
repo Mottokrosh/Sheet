@@ -192,29 +192,31 @@ function setUserCookie(res, user) {
 	});
 }
 
-function clearLogin(req, res) {
-	req.logout();
+// Log out and clear the cookies. passport removes the old session from the
+// database and starts a fresh one; that one is discarded too, so nothing is
+// stored and no new session cookie is sent. Only for a signed-in user:
+// passport saves the session first, which would otherwise store an empty
+// session for every anonymous request.
+function clearLogin(req, res, done) {
 	res.clearCookie('sheetuser');
 	res.clearCookie('sheet_session');
-	if (req.session) {
-		req.session.destroy(function () {});
+	if (!req.session || !req.isAuthenticated()) {
+		return done();
 	}
+	req.logout(function (err) {
+		if (err) {
+			return done(err);
+		}
+		req.session.destroy(done);
+	});
 }
 
-// Start a fresh session for this user (a new session id, so a session id
-// from before login can't be reused).
+// Log the user in. passport starts a fresh session (a new session id, so a
+// session id from before login can't be reused) and saves it.
 function startSession(req, user) {
 	return new Promise(function (resolve, reject) {
-		req.session.regenerate(function (err) {
-			if (err) {
-				return reject(err);
-			}
-			// Make sure passport writes into the new session, not the old one.
-			req.session[passport._key] = {};
-			req._passport.session = req.session[passport._key];
-			req.login(user, function (err) {
-				return err ? reject(err) : resolve();
-			});
+		req.login(user, function (err) {
+			return err ? reject(err) : resolve();
 		});
 	});
 }
@@ -272,8 +274,12 @@ function ensureAuthenticated(req, res, next) {
 				req.verifiedUser = verifiedUser;
 				return next();
 			}
-			clearLogin(req, res);
-			res.sendStatus(401);
+			clearLogin(req, res, function (err) {
+				if (err) {
+					return next(err);
+				}
+				res.sendStatus(401);
+			});
 		})
 		.catch(next)
 	;
@@ -491,9 +497,13 @@ app.delete('/collections/characters/:id', ensureAuthenticated, function(req, res
 
 // --- App Routes ---
 
-app.get('/logout', function (req, res){
-	clearLogin(req, res);
-	res.redirect(appFolder);
+app.get('/logout', function (req, res, next) {
+	clearLogin(req, res, function (err) {
+		if (err) {
+			return next(err);
+		}
+		res.redirect(appFolder);
+	});
 });
 
 app.use('/pathfinder_dev', express.static('app/'));
