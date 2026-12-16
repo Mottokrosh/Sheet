@@ -12,7 +12,8 @@
   "main": "server/web.js",
   "dependencies": {
     "connect-mongo": "^3.2.0",
-    "express": "^3.21.2",
+    "cookie-parser": "^1.4.7",
+    "express": "^4.22.3",
     "express-session": "^1.16.1",
     "express-sslify": "^1.2.0",
     "google-auth-library": "^5.0.0",
