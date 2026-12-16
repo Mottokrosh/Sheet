@@ -11,14 +11,14 @@
   "license": "MIT",
   "main": "server/web.js",
   "dependencies": {
-    "connect-mongo": "^3.2.0",
+    "connect-mongo": "^6.0.0",
     "cookie-parser": "^1.4.7",
     "express": "^4.22.3",
     "express-session": "^1.16.1",
     "express-sslify": "^1.2.0",
     "google-auth-library": "^5.0.0",
     "logfmt": "~0.21.0",
-    "mongodb": "^3.5.9",
+    "mongodb": "^7.10.1",
     "passport": "^0.4.1",
     "passport-github": "^1.1.0",
     "underscore": "^1.13.8"
