@@ -42,17 +42,27 @@ angular.module('sheetApp', [
 			});
 	})
 	.config(function ($httpProvider) {
-		var inci = function ($q, $location) {
+		var inci = function ($q, $location, $rootScope) {
 			return {
 				'responseError': function (rejection) {
-					// treat all errors as 401 for now
-					$location.path('/login');
+					var status = rejection.status;
+					if (status === 401) {
+						// not (or no longer) logged in
+						$location.path('/login');
+					} else if (status === 403) {
+						$rootScope.errorMessage = 'You can only change characters that belong to the account you are logged in with.';
+					} else if (status === 404) {
+						$rootScope.errorMessage = 'That character could not be found.';
+					} else {
+						// server or network trouble: don't pretend the user was logged out
+						$rootScope.errorMessage = 'Something went wrong talking to the server, so your last change may not have been saved. Please try again in a moment.';
+					}
 					return $q.reject(rejection);
 				}
 			};
 		};
 
-		inci.$inject = ['$q', '$location'];
+		inci.$inject = ['$q', '$location', '$rootScope'];
 
 		$httpProvider.interceptors.push(inci);
 	})
@@ -187,6 +197,7 @@ angular.module('sheetApp', [
 		});
 
 		$rootScope.$on('$routeChangeSuccess', function(ev, data) {
+			$rootScope.errorMessage = '';
 			if (data.$$route && data.$$route.controller) {
 				$rootScope.controllerName = data.$$route.controller;
 			}

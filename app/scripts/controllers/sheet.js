@@ -56,6 +56,7 @@ angular.module('sheetApp')
 		}
 
 		function saveOrUpdateError() {
+			$scope.saveText = '';
 			saveInProgress = false;
 		}
 
