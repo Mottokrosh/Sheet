@@ -297,9 +297,36 @@ app.patch(apiBase + '/characters/:id/comment', ensureAuthenticated, function (re
 });
 
 // Delete
-app.delete('/collections/characters/:id', function(req, res, next) {
+// Only the logged-in owner may delete a character. (The app itself soft-deletes
+// via PUT with status "deleted"; this endpoint is not called by the frontend.)
+app.delete('/collections/characters/:id', ensureAuthenticated, function(req, res, next) {
+	if (!ObjectId.isValid(req.params.id)) {
+		return res.send(404);
+	}
+	let user;
+	try {
+		user = JSON.parse(req.cookies.sheetuser);
+	} catch (err) {
+		return res.send(401);
+	}
+	if (!user || user.id === undefined || user.id === null) {
+		return res.send(401);
+	}
 	query(async (col) => {
-		await col.findOneAndDelete({ _id: new ObjectId(req.params.id) });
+		const doc = await col.findOne(
+			{ _id: new ObjectId(req.params.id) },
+			{ projection: { user: 1 } }
+		);
+		if (!doc) {
+			return res.send(404);
+		}
+		const owner = doc.user || {};
+		if (owner.id === undefined || owner.id === null ||
+			owner.id.toString() !== user.id.toString() ||
+			owner.provider !== user.provider) {
+			return res.send(403);
+		}
+		await col.deleteOne({ _id: doc._id });
 		res.send(204); // (No Content)
 	}, next);
 });
