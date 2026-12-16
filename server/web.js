@@ -11,7 +11,7 @@ if (!Object.getOwnPropertyDescriptor(http.ServerResponse.prototype, '_headers'))
 
 var express = require('express');
 var session = require('express-session');
-var MemoryStore = require('memorystore')(session);
+var MongoStore = require('connect-mongo')(session);
 var logfmt = require('logfmt');
 var _ = require('underscore');
 var { OAuth2Client } = require('google-auth-library');
@@ -24,11 +24,22 @@ var mongoUri = process.env.DB_URI,
 	appFolder = process.env.APP_FOLDER,
 	GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID,
 	GITHUB_CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET,
-	NEW_GOOGLE_CLIENT_ID = process.env.NEW_GOOGLE_CLIENT_ID;
+	NEW_GOOGLE_CLIENT_ID = process.env.NEW_GOOGLE_CLIENT_ID,
+	SESSION_SECRET = process.env.SESSION_SECRET,
+	isProduction = process.env.NODE_ENV !== 'development';
+
+// How long someone stays logged in without using the site. Every request
+// renews it, so regular players effectively never have to log in again.
+var SESSION_MAX_AGE = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+if (!SESSION_SECRET) {
+	console.log('WARNING: SESSION_SECRET is not set; using the legacy built-in secret.');
+	SESSION_SECRET = 'Sho0bd0obe3do0w4h';
+}
 
 var MongoClient = require('mongodb').MongoClient;
 var ObjectId = require('mongodb').ObjectId;
-var dbName = 'heroku_app22202560_copy';
+var dbName = process.env.DB_NAME || 'heroku_app22202560_copy';
 var collectionName = 'characters';
 
 var oAuth2Client = new OAuth2Client(NEW_GOOGLE_CLIENT_ID);
@@ -61,6 +72,46 @@ async function verifyGoogleUser(req) {
 	}
 }
 
+// --- Database ---
+
+// One shared client for the whole process. The driver keeps a connection pool
+// and reconnects on its own, so there is no need to connect per request.
+var clientPromise = null;
+
+function getClient() {
+	if (!clientPromise) {
+		var client = new MongoClient(mongoUri, {
+			useNewUrlParser: true,
+			useUnifiedTopology: true,
+			// Fail fast (well inside Heroku's 30s router timeout) so a broken
+			// connection shows up as a logged 500 instead of a hanging request.
+			serverSelectionTimeoutMS: 5000
+		});
+		clientPromise = client.connect().catch(function (err) {
+			clientPromise = null; // let the next request try again
+			throw err;
+		});
+	}
+	return clientPromise;
+}
+
+function getCollection() {
+	return getClient().then(function (client) {
+		return client.db(dbName).collection(collectionName);
+	});
+}
+
+// The session store only accepts a single connection attempt, so give it a
+// promise that keeps retrying until the database is reachable.
+function getClientWithRetry() {
+	return getClient().catch(function (err) {
+		console.log('Session store: database not reachable yet, retrying in 5s.', err.message);
+		return new Promise(function (resolve) {
+			setTimeout(resolve, 5000);
+		}).then(getClientWithRetry);
+	});
+}
+
 // --- Passport ---
 
 var passport = require('passport'),
@@ -87,8 +138,9 @@ function (accessToken, refreshToken, profile, done) {
 
 // --- Configuration ---
 
-if (process.env.NODE_ENV !== 'development') {
+if (isProduction) {
 	app.use(enforce.HTTPS({ trustProtoHeader: true })); // must be first
+	app.enable('trust proxy'); // so secure cookies work behind Heroku's router
 }
 app.use(logfmt.requestLogger());
 app.use(express.cookieParser());
@@ -96,23 +148,103 @@ app.use(express.json()); // this, urlencoded, and multipart supercede bodyParser
 app.use(express.urlencoded());
 app.use(express.multipart());
 app.use(express.methodOverride());
-app.use(session({
-	name: 'node_session',
-	cookie: { maxAge: 86400000 },
-	store: new MemoryStore({
-		checkPeriod: 3600000 // prune expired entries every 1h
-	}),
-	secret: 'Sho0bd0obe3do0w4h',
+// Sessions live in MongoDB, so logins survive restarts and deploys. MongoDB
+// removes expired sessions itself (TTL index on `expires`).
+var sessionStore = new MongoStore({
+	clientPromise: getClientWithRetry(),
+	dbName: dbName,
+	collection: 'sessions',
+	touchAfter: 24 * 60 * 60 // write an unchanged session back at most once a day
+});
+
+var sessionMiddleware = session({
+	name: 'sheet_session',
+	secret: SESSION_SECRET,
+	store: sessionStore,
+	resave: false,
 	saveUninitialized: false,
-	resave: true
-}));
-app.use(passport.initialize());
-app.use(passport.session());
+	rolling: true, // every response renews the 30 days
+	cookie: {
+		maxAge: SESSION_MAX_AGE,
+		httpOnly: true,
+		secure: isProduction,
+		sameSite: 'lax'
+	}
+});
+
+// Only routes that need to know who is logged in get sessions, so static
+// files never wait on the database.
+function sessionReady(req, res, next) {
+	if (sessionStore.state !== 'connected') {
+		return res.send(503); // shown as an error banner, not as a logout
+	}
+	next();
+}
+
+['/api', '/collections', '/auth', '/logout'].forEach(function (path) {
+	app.use(path, sessionReady);
+	app.use(path, sessionMiddleware);
+	app.use(path, passport.initialize());
+	app.use(path, passport.session());
+});
+
+// The `sheetuser` cookie only tells the app who is logged in, for display and
+// for its character list query. It holds no secret: the server always goes by
+// the session. It lasts as long as the session.
+function setUserCookie(res, user) {
+	res.cookie('sheetuser', JSON.stringify(_.omit(user, ['token', '_raw', '_json'])), {
+		maxAge: SESSION_MAX_AGE,
+		secure: isProduction,
+		sameSite: 'lax'
+	});
+}
+
+function clearLogin(req, res) {
+	req.logout();
+	res.clearCookie('sheetuser');
+	res.clearCookie('sheet_session');
+	if (req.session) {
+		req.session.destroy(function () {});
+	}
+}
+
+// Start a fresh session for this user (a new session id, so a session id
+// from before login can't be reused).
+function startSession(req, user) {
+	return new Promise(function (resolve, reject) {
+		req.session.regenerate(function (err) {
+			if (err) {
+				return reject(err);
+			}
+			// Make sure passport writes into the new session, not the old one.
+			req.session[passport._key] = {};
+			req._passport.session = req.session[passport._key];
+			req.login(user, function (err) {
+				return err ? reject(err) : resolve();
+			});
+		});
+	});
+}
+
+function googleUser(payload) {
+	return {
+		provider: 'google',
+		id: payload.sub,
+		displayName: payload.name,
+		name: {
+			givenName: payload.given_name,
+			familyName: payload.family_name
+		},
+		emails: [{ value: payload.email }],
+		email: payload.email,
+		avatar: payload.picture
+	};
+}
 
 function authCallbackHandler(req, res) {
 	// write out the user profile into a cookie for the app
 	var user = _.omit(req.user, ['_raw', '_json']);
-	res.cookie('sheetuser', JSON.stringify(user));
+	setUserCookie(res, user);
 	// redirect to app's home
 	//res.redirect(appFolder); MYSTERIOUS BUG
 	res.redirect('/redirect.html'); // hacky workaround
@@ -122,17 +254,24 @@ function authCallbackHandler(req, res) {
 
 // Sets req.verifiedUser ({ id, provider }) to the identity that was actually
 // verified, so routes never have to trust ids from the cookie or the body.
+//
+// Normally that is the session. Until everyone has a session, a still-valid
+// Google token in the old-style cookie is accepted once and turned into one.
 function ensureAuthenticated(req, res, next) {
+	if (req.isAuthenticated() && req.user && req.user.id !== undefined && req.user.id !== null) {
+		req.verifiedUser = { id: String(req.user.id), provider: req.user.provider };
+		return next();
+	}
+
 	verifyGoogleUser(req)
 		.then(function (ticket) {
-			return { id: ticket.getPayload().sub, provider: 'google' };
-		}, function (err) {
-			if (err) {
-				console.log('UNSUCCESSFUL GOOGLE TOKEN VERIFICATION', err.message);
-			}
-			if (req.isAuthenticated() && req.user && req.user.id !== undefined) {
-				return { id: String(req.user.id), provider: req.user.provider };
-			}
+			var user = googleUser(ticket.getPayload());
+			return startSession(req, user).then(function () {
+				setUserCookie(res, user);
+				console.log('SESSION CREATED FROM LEGACY GOOGLE TOKEN');
+				return { id: user.id, provider: 'google' };
+			});
+		}, function () {
 			return null;
 		})
 		.then(function (verifiedUser) {
@@ -140,36 +279,11 @@ function ensureAuthenticated(req, res, next) {
 				req.verifiedUser = verifiedUser;
 				return next();
 			}
-			console.log('UNAUTHORIZED');
-			req.logout();
-			res.clearCookie('sheetuser');
+			clearLogin(req, res);
 			res.send(401);
 		})
 		.catch(next)
 	;
-}
-
-// One shared client for the whole process. The driver keeps a connection pool
-// and reconnects on its own, so there is no need to connect per request.
-var clientPromise = null;
-
-function getCollection() {
-	if (!clientPromise) {
-		var client = new MongoClient(mongoUri, {
-			useNewUrlParser: true,
-			useUnifiedTopology: true,
-			// Fail fast (well inside Heroku's 30s router timeout) so a broken
-			// connection shows up as a logged 500 instead of a hanging request.
-			serverSelectionTimeoutMS: 5000
-		});
-		clientPromise = client.connect().catch(function (err) {
-			clientPromise = null; // let the next request try again
-			throw err;
-		});
-	}
-	return clientPromise.then(function (client) {
-		return client.db(dbName).collection(collectionName);
-	});
 }
 
 async function query(cb, next) {
@@ -183,6 +297,31 @@ async function query(cb, next) {
 }
 
 // --- Auth Routes ---
+
+// Google Identity Services hands the browser an ID token; the browser posts
+// it here once, and we verify it and start a session.
+app.post('/auth/google', function (req, res, next) {
+	var credential = req.body && req.body.credential;
+	if (!credential) {
+		return res.send(400);
+	}
+	oAuth2Client.verifyIdToken({ idToken: credential, audience: NEW_GOOGLE_CLIENT_ID })
+		.then(function (ticket) {
+			var payload = ticket.getPayload();
+			if (!payload || !payload.sub) {
+				throw new Error('No user ID.');
+			}
+			var user = googleUser(payload);
+			return startSession(req, user).then(function () {
+				setUserCookie(res, user);
+				res.send(_.pick(user, ['id', 'provider', 'displayName']));
+			});
+		}, function (err) {
+			console.log('GOOGLE SIGN-IN REJECTED', err.message);
+			res.send(401);
+		})
+		.catch(next);
+});
 
 app.get('/auth/github', passport.authenticate('github'));
 
@@ -359,8 +498,7 @@ app.delete('/collections/characters/:id', ensureAuthenticated, function(req, res
 // --- App Routes ---
 
 app.get('/logout', function (req, res){
-	req.logout();
-	res.clearCookie('sheetuser');
+	clearLogin(req, res);
 	res.redirect(appFolder);
 });
 
