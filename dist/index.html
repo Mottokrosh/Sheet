@@ -12,7 +12,7 @@
 		<script src="https://accounts.google.com/gsi/client"></script>
 		<link href="https://fonts.googleapis.com/css?family=Goudy+Bookletter+1911&v1" rel="stylesheet" type="text/css">
 		<link href="https://fonts.googleapis.com/css?family=Caudex:regular,bold&v1" rel="stylesheet" type="text/css">
-		<link rel="stylesheet" href="styles/90277e50.main.css"/>
+		<link rel="stylesheet" href="styles/0067abe8.main.css"/>
 	</head>
 	<body ng-app="sheetApp" ng-class="controllerName">
 		<!--[if lt IE 9]>
@@ -30,6 +30,10 @@
 			<header>
 				<p class="logo"><a href="#/"><img src="images/83c9e335.meocs-logo.png" width="480" alt="Mottokrosh's Eldritch Online Character Sheet for the Pathfinder Roleplaying Game"></a></p>
 			</header>
+			<div class="error-banner" role="alert" ng-show="errorMessage">
+				<p>{{errorMessage}}</p>
+				<button type="button" ng-click="$root.errorMessage = ''">Dismiss</button>
+			</div>
 			<div class="container" ng-view=""></div>
 			<div class="site-footer">
 				<a class="site-footer-cover" ng-href="{{houseAd.footerUrl}}" target="_blank" rel="noopener">
@@ -58,6 +62,6 @@
 
 		<script src="scripts/aecaa445.modules.js"></script>
 
-		<script src="scripts/f6a644a3.scripts.js"></script>
+		<script src="scripts/e1f75654.scripts.js"></script>
 	</body>
 </html>
